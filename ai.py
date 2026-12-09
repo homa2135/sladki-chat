@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import time
 from typing import Any
 
@@ -15,7 +17,7 @@ from aiogram.types import Message
 
 import config
 import db
-from moderation import ChatAllowedFilter, esc, mention_html, now_label, send_log
+from moderation import ChatAllowedFilter, mention_html, now_label, send_log
 
 log = logging.getLogger(__name__)
 
@@ -30,8 +32,12 @@ def _format_cooldown(seconds: float) -> str:
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+def _api_key() -> str:
+    return os.environ.get("DEEPSEEK_API_KEY") or config.DEEPSEEK_API_KEY
+
+
 async def _call_deepseek(question: str) -> str:
-    if not config.DEEPSEEK_API_KEY:
+    if not _api_key():
         raise RuntimeError("DEEPSEEK_API_KEY не задан")
 
     payload: dict[str, Any] = {
@@ -41,17 +47,16 @@ async def _call_deepseek(question: str) -> str:
         "temperature": 0.7,
     }
     headers = {
-        "Authorization": f"Bearer {config.DEEPSEEK_API_KEY}",
+        "Authorization": f"Bearer {_api_key()}",
         "Content-Type": "application/json",
     }
     timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
         async with session.post(
             config.DEEPSEEK_API_URL, json=payload, headers=headers
         ) as response:
-            body = await response.text()
             if response.status != 200:
-                raise RuntimeError(f"HTTP {response.status}: {body[:300]}")
+                raise RuntimeError(f"HTTP {response.status}")
             data = await response.json()
 
     try:
@@ -84,7 +89,7 @@ async def cmd_ask(message: Message) -> None:
             f"Слишком длинный вопрос: максимум {config.ASK_MAX_QUESTION} символов."
         )
         return
-    if not config.DEEPSEEK_API_KEY:
+    if not _api_key():
         await message.reply("ИИ пока не настроен: нет DEEPSEEK_API_KEY.")
         return
 
@@ -103,17 +108,23 @@ async def cmd_ask(message: Message) -> None:
         )
         return
 
-    if not db.spend_coins(user.id, ASK_PRICE, "ask", question[:120]):
+    if not db.spend_coins(user.id, ASK_PRICE, "ask"):
         await message.reply("Не хватает коинов.")
         return
 
+    if len(_last_ask) > 4096:
+        expired = [key for key, stamp in _last_ask.items() if now - stamp >= ASK_COOLDOWN_SECONDS]
+        for key in expired:
+            _last_ask.pop(key, None)
     _last_ask[user.id] = now
-    await message.reply("🤖 <b>DeepSeek думает...</b>", parse_mode="HTML")
-
     try:
+        await message.reply("🤖 <b>DeepSeek думает...</b>", parse_mode="HTML")
         answer = await _call_deepseek(question)
+    except asyncio.CancelledError:
+        db.add_coins(user.id, ASK_PRICE, "ask_refund", "cancelled")
+        raise
     except Exception as exc:
-        log.exception("Ошибка DeepSeek: %s", exc)
+        log.warning("Не удалось получить ответ DeepSeek (%s)", type(exc).__name__)
         db.add_coins(user.id, ASK_PRICE, "ask_refund", "API error")
         _last_ask.pop(user.id, None)
         await message.reply(
@@ -121,12 +132,15 @@ async def cmd_ask(message: Message) -> None:
         )
         return
 
-    await message.reply(answer, parse_mode=None)
+    try:
+        await message.reply(answer, parse_mode=None)
+    except (Exception, asyncio.CancelledError):
+        db.add_coins(user.id, ASK_PRICE, "ask_refund", "delivery error")
+        raise
     await send_log(
         message.bot,
         "❓ <b>ASK</b>\n"
         f"👤 {mention_html(user)}\n"
-        f"💬 {esc(question[:500])}\n"
         f"📏 ответ: {len(answer)} символов\n"
         f"💰 {ASK_PRICE} коинов\n"
         f"🕒 {now_label()}",

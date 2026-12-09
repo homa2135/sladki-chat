@@ -50,6 +50,15 @@ CREATE TABLE IF NOT EXISTS activity (
     UNIQUE (chat_id, user_id, day)
 );
 
+CREATE TABLE IF NOT EXISTS activity_guard (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    counted_at INTEGER NOT NULL,
+    digest BLOB NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS top_awards (
     chat_id     INTEGER NOT NULL,
     day         TEXT NOT NULL,
@@ -99,6 +108,58 @@ CREATE TABLE IF NOT EXISTS game_bets (
     updated_at  INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS quest_boards (
+    user_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    quests TEXT NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS progress_events (
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    PRIMARY KEY (user_id, kind, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS player_settings (
+    user_id INTEGER PRIMARY KEY,
+    tone TEXT NOT NULL DEFAULT 'normal',
+    title TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ranking_privacy (
+    user_id INTEGER PRIMARY KEY,
+    hidden INTEGER NOT NULL CHECK (hidden IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS inventory (
+    user_id INTEGER NOT NULL,
+    item TEXT NOT NULL,
+    PRIMARY KEY (user_id, item)
+);
+
+CREATE TABLE IF NOT EXISTS weekly_attempts (
+    user_id INTEGER NOT NULL,
+    week TEXT NOT NULL,
+    solved INTEGER NOT NULL,
+    PRIMARY KEY (user_id, week)
+);
+
+CREATE TABLE IF NOT EXISTS bot_flags (
+    name TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+);
+
+CREATE INDEX IF NOT EXISTS idx_progress_user_day
+    ON progress_events (user_id, day, kind);
+CREATE INDEX IF NOT EXISTS idx_activity_user_day ON activity (user_id, day);
+CREATE INDEX IF NOT EXISTS idx_activity_date_chat ON activity (day, chat_id);
+CREATE INDEX IF NOT EXISTS idx_quest_claims_user_day ON quest_claims (user_id, day);
+CREATE INDEX IF NOT EXISTS idx_thanks_giver_day ON thanks (giver_id, day);
+
+CREATE INDEX IF NOT EXISTS idx_user_username ON users (username COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_transactions_user_time
     ON transactions (user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_activity_day
@@ -175,9 +236,28 @@ def get_user(user_id: int) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+def users_named(username: str) -> list[int]:
+    rows = conn().execute(
+        "SELECT user_id FROM users WHERE username = ? COLLATE NOCASE", (username,),
+    ).fetchall()
+    return [row["user_id"] for row in rows]
+
+
 def get_balance(user_id: int) -> int:
     row = conn().execute("SELECT coins FROM users WHERE user_id = ?", (user_id,)).fetchone()
     return int(row["coins"]) if row else 0
+
+
+def record_delta(
+    connection: sqlite3.Connection, user_id: int, amount: int, reason: str,
+    meta: str | None, now: int,
+) -> None:
+    """Обновляет существующий счёт и журнал внутри транзакции вызывающего кода."""
+    connection.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (amount, user_id))
+    connection.execute(
+        "INSERT INTO transactions (user_id, amount, reason, meta, created_at) VALUES (?, ?, ?, ?, ?)",
+        (user_id, amount, reason, meta, now),
+    )
 
 
 def add_coins(
@@ -190,12 +270,7 @@ def add_coins(
     now = int(time.time())
     with conn() as c:
         _ensure(c, user_id, username, now)
-        c.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (amount, user_id))
-        c.execute(
-            "INSERT INTO transactions (user_id, amount, reason, meta, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (user_id, amount, reason, meta, now),
-        )
+        record_delta(c, user_id, amount, reason, meta, now)
         row = c.execute("SELECT coins FROM users WHERE user_id = ?", (user_id,)).fetchone()
         return int(row["coins"])
 
@@ -338,18 +413,35 @@ def get_top_balances(limit: int = 10) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def _increment_activity(connection, chat_id: int, user_id: int, day: str) -> None:
+    connection.execute(
+        "INSERT INTO activity (chat_id, user_id, day, count) VALUES (?, ?, ?, 1) "
+        "ON CONFLICT(chat_id, user_id, day) DO UPDATE SET count = count + 1",
+        (chat_id, user_id, day),
+    )
+
+
 def increment_activity(chat_id: int, user_id: int, day: str) -> None:
-    now = int(time.time())
-    with conn() as c:
-        _ensure(c, user_id, None, now)
-        c.execute(
-            """
-            INSERT INTO activity (chat_id, user_id, day, count)
-            VALUES (?, ?, ?, 1)
-            ON CONFLICT(chat_id, user_id, day) DO UPDATE SET count = count + 1
-            """,
-            (chat_id, user_id, day),
+    with conn() as connection:
+        _increment_activity(connection, chat_id, user_id, day)
+
+
+def count_message(chat_id: int, user_id: int, day: str, now: int, digest: bytes) -> bool:
+    """Считает активность не чаще одного раза в 15 секунд и отсеивает копии подряд."""
+    with conn() as connection:
+        result = connection.execute(
+            "INSERT INTO activity_guard VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(chat_id, user_id) DO UPDATE SET day = excluded.day, "
+            "counted_at = excluded.counted_at, digest = excluded.digest "
+            "WHERE activity_guard.day < excluded.day OR (activity_guard.day = excluded.day "
+            "AND activity_guard.counted_at <= excluded.counted_at - 15 "
+            "AND activity_guard.digest <> excluded.digest)",
+            (chat_id, user_id, day, now, digest),
         )
+        if not result.rowcount:
+            return False
+        _increment_activity(connection, chat_id, user_id, day)
+        return True
 
 
 def get_top_activity(chat_id: int, day: str, limit: int = 3) -> list[dict[str, Any]]:
@@ -401,12 +493,14 @@ def delete_member_tag(chat_id: int, user_id: int) -> None:
         )
 
 
-def get_active_chats(day: str) -> list[int]:
+def get_unawarded_chats(day: str) -> list[int]:
     rows = conn().execute(
-        "SELECT DISTINCT chat_id FROM activity WHERE day = ? AND count > 0",
+        "SELECT DISTINCT a.chat_id FROM activity a WHERE a.day = ? AND a.count > 0 "
+        "AND NOT EXISTS (SELECT 1 FROM top_awards t WHERE t.chat_id = a.chat_id AND t.day = a.day)",
         (day,),
     ).fetchall()
     return [int(row["chat_id"]) for row in rows]
+
 
 def award_top(chat_id: int, day: str, rewards: list[int]) -> dict[str, Any]:
     """
@@ -414,6 +508,7 @@ def award_top(chat_id: int, day: str, rewards: list[int]) -> dict[str, Any]:
     Если активности не было, ставит служебную отметку place=0.
     """
     with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
         exists = c.execute(
             "SELECT 1 FROM top_awards WHERE chat_id = ? AND day = ? LIMIT 1",
             (chat_id, day),
@@ -598,6 +693,8 @@ def create_bet(
     now = int(time.time())
     with conn() as c:
         _ensure(c, x_id, None, now)
+        if c.execute("SELECT 1 FROM game_bets WHERE id = ?", (bet_id,)).fetchone():
+            return False, "duplicate"
         _ensure(c, o_id, None, now)
         rows = {
             int(row["user_id"]): int(row["coins"])
@@ -642,16 +739,14 @@ def finish_bet(bet_id: str, winner_id: int, payout: int) -> bool:
     """Закрывает ставку и начисляет выигрыш. False — уже закрыта."""
     now = int(time.time())
     with conn() as c:
-        row = c.execute(
-            "SELECT status FROM game_bets WHERE id = ?", (bet_id,)
-        ).fetchone()
-        if row is None or row["status"] != "active":
-            return False
-        c.execute(
+        cursor = c.execute(
             "UPDATE game_bets SET status = 'finished', winner_id = ?, updated_at = ? "
-            "WHERE id = ?",
-            (winner_id, now, bet_id),
+            "WHERE id = ? AND status = 'active' AND ? IN (x_id, o_id) "
+            "AND ? BETWEEN 0 AND 2 * amount",
+            (winner_id, now, bet_id, winner_id, payout),
         )
+        if not cursor.rowcount:
+            return False
         if payout > 0:
             _ensure(c, winner_id, None, now)
             c.execute(
@@ -671,15 +766,12 @@ def refund_bet(bet_id: str) -> bool:
     now = int(time.time())
     with conn() as c:
         row = c.execute(
-            "SELECT x_id, o_id, amount, status FROM game_bets WHERE id = ?",
-            (bet_id,),
-        ).fetchone()
-        if row is None or row["status"] != "active":
-            return False
-        c.execute(
-            "UPDATE game_bets SET status = 'refunded', updated_at = ? WHERE id = ?",
+            "UPDATE game_bets SET status = 'refunded', updated_at = ? "
+            "WHERE id = ? AND status = 'active' RETURNING x_id, o_id, amount",
             (now, bet_id),
-        )
+        ).fetchone()
+        if row is None:
+            return False
         for user_id in (int(row["x_id"]), int(row["o_id"])):
             c.execute(
                 "UPDATE users SET coins = coins + ? WHERE user_id = ?",

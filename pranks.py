@@ -96,6 +96,9 @@ async def cb_prank_tag(callback: CallbackQuery) -> None:
 
 @router.message(ChatAllowedFilter(), Command("mut"))
 async def cmd_mut(message: Message) -> None:
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эта команда работает в группе.")
+        return
     user = message.from_user
     if user is None:
         return
@@ -119,7 +122,7 @@ async def cmd_mut(message: Message) -> None:
     try:
         member = await message.bot.get_chat_member(message.chat.id, target.id)
     except Exception as exc:
-        await message.reply(f"Не нашёл участника: <code>{esc(exc)}</code>", parse_mode="HTML")
+        await message.reply("Не удалось проверить участника. Проверь права бота.", parse_mode="HTML")
         return
 
     if member.status in ("creator", "administrator"):
@@ -128,10 +131,9 @@ async def cmd_mut(message: Message) -> None:
     if member.status in ("left", "kicked"):
         await message.reply("Этого человека нет в чате.")
         return
-    if member.status == "restricted" and member.permissions is not None:
-        if member.permissions.can_send_messages is False:
-            await message.reply("Он уже замучен.")
-            return
+    if member.status == "restricted" and not member.can_send_messages:
+        await message.reply("Он уже замучен.")
+        return
 
     balance = db.get_balance(user.id)
     if balance < PRANK_PRICE:
@@ -178,6 +180,9 @@ async def cmd_mut(message: Message) -> None:
 
 @router.message(ChatAllowedFilter(), Command("tag"))
 async def cmd_tag(message: Message) -> None:
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эта команда работает в группе.")
+        return
     user = message.from_user
     if user is None:
         return
@@ -214,7 +219,7 @@ async def cmd_tag(message: Message) -> None:
         member = await message.bot.get_chat_member(message.chat.id, target.id)
     except Exception as exc:
         await message.reply(
-            f"Не нашёл участника: <code>{esc(exc)}</code>",
+            "Не удалось проверить участника. Проверь права бота.",
             parse_mode="HTML",
         )
         return

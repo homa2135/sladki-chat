@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import logging
+from secrets import token_hex
 from datetime import datetime, timedelta, timezone
+from hashlib import blake2b
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, F, Router, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import BaseFilter, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -20,22 +22,25 @@ from aiogram.types import (
     Message,
 )
 
+import clock
 import config
 import db
+import progression as progress
+from ui import esc
 
 log = logging.getLogger(__name__)
 
+def chat_allowed(chat: types.Chat) -> bool:
+    return chat.type == "private" or not config.CHAT_IDS or chat.id in config.CHAT_IDS
+
+
 class ChatAllowedFilter(BaseFilter):
     async def __call__(self, message: Message) -> bool:
-        return not config.CHAT_IDS or message.chat.id in config.CHAT_IDS
+        return chat_allowed(message.chat)
 
 
 router = Router(name="moderation")
 admin_router = Router(name="admin")
-
-def esc(value: Any) -> str:
-    return html.escape(str(value))
-
 
 def format_user(user: types.User) -> str:
     if user.username:
@@ -50,7 +55,7 @@ def mention_html(user: types.User) -> str:
 
 
 def now_label() -> str:
-    return config.now_local().strftime("%d.%m.%Y %H:%M") + f" ({config.TZ})"
+    return clock.now_local().strftime("%d.%m.%Y %H:%M") + f" ({config.TZ})"
 
 
 async def send_log(bot: Bot, text: str) -> None:
@@ -114,6 +119,8 @@ async def unban_member(bot: Bot, chat_id: int, user_id: int) -> None:
 
 def _qualifies_activity(message: Message) -> bool:
     text = message.text or ""
+    if message.chat.type not in ("group", "supergroup"):
+        return False
     if not text or text.startswith(("/", "!")) or len(text) < getattr(config, "MIN_MSG_LEN", 15):
         return False
     if message.from_user is None or message.from_user.is_bot:
@@ -123,30 +130,6 @@ def _qualifies_activity(message: Message) -> bool:
         return False
     return True
 
-
-class CommandCleanupMiddleware(BaseMiddleware):
-    """Удаляет сообщение с командой в группах после её обработки."""
-
-    async def __call__(self, handler, event: Message, data):  # type: ignore[override]
-        if not isinstance(event, Message):
-            return await handler(event, data)
-
-        is_command = bool(
-            event.text
-            and event.text.startswith(("/", "!"))
-            and event.from_user
-            and not event.from_user.is_bot
-        )
-        in_group = event.chat.type in ("group", "supergroup")
-
-        try:
-            return await handler(event, data)
-        finally:
-            if is_command and in_group:
-                try:
-                    await event.delete()
-                except Exception as exc:
-                    log.warning("Не удалось удалить команду %s: %s", event.text[:40], exc)
 
 class ChatMiddleware(BaseMiddleware):
     """Учёт активности до обработки команд."""
@@ -166,8 +149,10 @@ class ChatMiddleware(BaseMiddleware):
                 db.ensure_user(user.id, user.username)
 
             if _qualifies_activity(event):
-                day = config.day_key()
-                db.increment_activity(event.chat.id, event.from_user.id, day)
+                now = clock.now_local()
+                normalized = " ".join(event.text.casefold().split())
+                digest = blake2b(normalized.encode(), digest_size=16).digest()
+                db.count_message(event.chat.id, user.id, clock.day_key(now), int(now.timestamp()), digest)
         except Exception:
             log.exception("Ошибка в ChatMiddleware")
 
@@ -195,7 +180,7 @@ async def resolve_target(message: Message, arg: str | None = None) -> types.User
             return member.user
         except Exception:
             return None
-    if arg.lstrip("-").isdigit():
+    if arg.isascii() and len(arg) <= 16 and arg.isdigit() and int(arg) > 0:
         user_id = int(arg)
         try:
             member = await message.bot.get_chat_member(message.chat.id, user_id)
@@ -206,15 +191,16 @@ async def resolve_target(message: Message, arg: str | None = None) -> types.User
 
 
 def _parse_amount(value: str | None) -> int | None:
-    if value is None or not value.lstrip("-").isdigit():
+    if not value or len(value) > 7 or not value.isascii() or not value.isdigit():
         return None
     amount = int(value)
-    return amount if amount > 0 else None
+    return amount if 0 < amount <= 1_000_000 else None
 
 
 class AdminPanelState(StatesGroup):
     waiting_give = State()
     waiting_take = State()
+    confirming = State()
 
 
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
@@ -223,6 +209,9 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="➕ Выдать коины", callback_data="admin:give"),
                 InlineKeyboardButton(text="➖ Забрать коины", callback_data="admin:take"),
+            ],
+            [
+                InlineKeyboardButton(text="Переключатели", callback_data="admin:flags"),
             ],
             [
                 InlineKeyboardButton(text="🔄 Обновить", callback_data="admin:refresh"),
@@ -242,12 +231,12 @@ def admin_input_keyboard() -> InlineKeyboardMarkup:
 
 def _parse_id_amount(text: str) -> tuple[int, int] | None:
     parts = (text or "").split()
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    if len(parts) != 2 or not (parts[0].isascii() and parts[0].isdigit() and len(parts[0]) <= 16):
         return None
-    user_id, amount = int(parts[0]), int(parts[1])
-    if user_id <= 0 or amount <= 0:
-        return None
-    return user_id, amount
+    user_id = int(parts[0])
+    amount = _parse_amount(parts[1])
+    return (user_id, amount) if user_id > 0 and amount is not None else None
+
 
 def admin_panel_text() -> str:
     stats = db.get_stats()
@@ -267,6 +256,7 @@ def admin_panel_text() -> str:
         "▸ <b>Команды в чате</b>\n"
         "<code>/give ID СУММА</code> — начислить\n"
         "<code>/take ID СУММА</code> — списать\n"
+        "<code>/mute ID 10</code> или <code>/ban ID</code> — ограничить\n"
         "<code>/unmute ID</code> — размутить\n"
         "<code>/unban ID</code> — разбанить\n\n"
         "▸ <b>В личке</b>\n"
@@ -301,11 +291,58 @@ async def cb_admin_panel(callback: CallbackQuery, state: FSMContext) -> None:
         return
 
     message = callback.message
-    if not isinstance(message, Message):
+    if not isinstance(message, Message) or message.chat.type != "private":
         await callback.answer("Сообщение устарело", show_alert=True)
         return
 
     action = (callback.data or "").split(":", 1)[-1]
+
+    if action == "flags" or action.startswith("flag:"):
+        _, _, request = action.partition(":")
+        name, _, wanted = request.partition(":")
+        if name in progress.FLAGS and wanted in {"0", "1"}:
+            value = wanted == "1"
+            changed = progress.enabled(name) != value
+            progress.set_enabled(name, value)
+            await callback.answer("Включено" if value else "Выключено")
+            if changed:
+                log.info("Администратор %s изменил %s на %s", callback.from_user.id, name, value)
+        else:
+            await callback.answer()
+        await state.clear()
+        buttons = []
+        for key, title in progress.FLAGS.items():
+            value = progress.enabled(key)
+            buttons.append([InlineKeyboardButton(
+                text=f"{title} · {'вкл' if value else 'выкл'}",
+                callback_data=f"admin:flag:{key}:{int(not value)}",
+            )])
+        buttons.append([InlineKeyboardButton(text="Назад", callback_data="admin:panel")])
+        try:
+            await message.edit_text("Функции бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in exc.message.lower():
+                raise
+        return
+
+    if action.startswith("confirm:"):
+        token = action.partition(":")[2]
+        pending = await state.get_data()
+        if await state.get_state() != AdminPanelState.confirming.state or pending.get("token") != token:
+            await callback.answer("Подтверждение устарело.")
+            return
+        await state.clear()
+        user_id, amount, operation = pending["target"], pending["amount"], pending["operation"]
+        operator = callback.from_user.id
+        if operation == "give":
+            actual = amount
+            balance = db.add_coins(user_id, amount, "admin_give_dm", f"by={operator}")
+        else:
+            actual, balance = db.take_coins(user_id, amount, "admin_take_dm", f"by={operator}")
+        await callback.answer(f"Готово. Изменено: {actual}. Баланс: {balance}.", show_alert=True)
+        await send_log(message.bot, f"Админ {operator}: {operation} {actual} → {user_id}")
+        await message.edit_text(admin_panel_text(), parse_mode="HTML", reply_markup=admin_panel_keyboard())
+        return
 
     if action == "give":
         await state.set_state(AdminPanelState.waiting_give)
@@ -354,73 +391,27 @@ async def cb_admin_panel(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 @admin_router.message(AdminPanelState.waiting_give, F.chat.type == "private", F.text)
-async def process_admin_give(message: Message, state: FSMContext) -> None:
-    if message.from_user is None or not is_admin(message.from_user.id):
-        await state.clear()
-        return
-
-    parsed = _parse_id_amount(message.text or "")
-    if parsed is None:
-        await message.reply(
-            "Формат: <code>ID СУММА</code> (положительные числа).",
-            parse_mode="HTML",
-        )
-        return
-
-    user_id, amount = parsed
-    balance = db.add_coins(
-        user_id, amount, "admin_give_dm", f"by={message.from_user.id}"
-    )
-    await state.clear()
-    await message.reply(
-        f"✅ Выдано <b>{amount}</b> коинов пользователю <code>{user_id}</code>.\n"
-        f"Баланс: <b>{balance}</b>.",
-        parse_mode="HTML",
-    )
-    await send_log(
-        message.bot,
-        "💰 <b>АДМИН: GIVE (DM)</b>\n"
-        f"👤 id <code>{user_id}</code>\n"
-        f"➕ {amount}\n"
-        f"👮 {format_user(message.from_user)}\n"
-        f"🕒 {now_label()}",
-    )
-    await _reply_panel(message)
-
-
 @admin_router.message(AdminPanelState.waiting_take, F.chat.type == "private", F.text)
-async def process_admin_take(message: Message, state: FSMContext) -> None:
-    if message.from_user is None or not is_admin(message.from_user.id):
+async def prepare_admin_transfer(message: Message, state: FSMContext) -> None:
+    if not await _admin_only(message):
         await state.clear()
         return
-
     parsed = _parse_id_amount(message.text or "")
     if parsed is None:
-        await message.reply(
-            "Формат: <code>ID СУММА</code> (положительные числа).",
-            parse_mode="HTML",
-        )
+        await message.reply("Введи ID и сумму от 1 до 1 000 000.")
         return
-
     user_id, amount = parsed
-    actual, balance = db.take_coins(
-        user_id, amount, "admin_take_dm", f"by={message.from_user.id}"
-    )
-    await state.clear()
-    await message.reply(
-        f"✅ Списано <b>{actual}</b> коинов у пользователя <code>{user_id}</code>.\n"
-        f"Баланс: <b>{balance}</b>.",
-        parse_mode="HTML",
-    )
-    await send_log(
-        message.bot,
-        "💰 <b>АДМИН: TAKE (DM)</b>\n"
-        f"👤 id <code>{user_id}</code>\n"
-        f"➖ {actual}\n"
-        f"👮 {format_user(message.from_user)}\n"
-        f"🕒 {now_label()}",
-    )
-    await _reply_panel(message)
+    give = await state.get_state() == AdminPanelState.waiting_give.state
+    token = token_hex(8)
+    await state.set_data(dict(target=user_id, amount=amount, operation="give" if give else "take", token=token))
+    await state.set_state(AdminPanelState.confirming)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Подтвердить", callback_data=f"admin:confirm:{token}"),
+        InlineKeyboardButton(text="Отмена", callback_data="admin:panel"),
+    ]])
+    await message.reply(f"{'Выдать' if give else 'Списать'} {amount} коинов. Пользователь {user_id}.",
+                        reply_markup=keyboard)
+
 
 @admin_router.message(ChatAllowedFilter(), Command("give"))
 async def cmd_give(message: Message) -> None:
@@ -488,51 +479,47 @@ async def cmd_take(message: Message) -> None:
     )
 
 
-async def _single_target_command(message: Message, command: str) -> tuple[types.User | None, str | None]:
+@admin_router.message(ChatAllowedFilter(), Command("mute", "ban", "unmute", "unban"))
+async def change_member_restrictions(message: Message) -> None:
+    if not await _admin_only(message):
+        return
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Команда модерации работает в группе.")
+        return
     parts = (message.text or "").split()
-    arg = parts[1] if len(parts) > 1 else None
-    target = await resolve_target(message, arg)
-    return target, arg
-
-
-@admin_router.message(ChatAllowedFilter(), Command("unmute"))
-async def cmd_unmute(message: Message) -> None:
-    if not await _admin_only(message):
-        return
-    target, _ = await _single_target_command(message, "unmute")
+    command = parts[0][1:].split("@", 1)[0].lower()
+    replied = message.reply_to_message is not None
+    target = await resolve_target(message, parts[1] if not replied and len(parts) > 1 else None)
     if target is None:
-        await message.reply("Формат: <code>/unmute ID_ПОЛЬЗОВАТЕЛЯ</code> (или реплаем)", parse_mode="HTML")
+        await message.reply(f"Укажи Telegram ID после /{command} или ответь на сообщение участника.")
+        return
+    if target.id in (message.from_user.id, message.bot.id) or is_admin(target.id):
+        await message.reply("Этот участник защищён от команды.")
         return
     try:
-        await unmute_member(message.bot, message.chat.id, target.id)
-        await message.reply(f"🔊 {mention_html(target)} размучен.", parse_mode="HTML")
-        await send_log(
-            message.bot,
-            f"🔊 <b>РАЗМУТ</b>\n👤 {format_user(target)}\n"
-            f"👮 {format_user(message.from_user)}\n🕒 {now_label()}",
-        )
-    except Exception as exc:
-        await message.reply(f"Не удалось: <code>{esc(exc)}</code>", parse_mode="HTML")
-
-
-@admin_router.message(ChatAllowedFilter(), Command("unban"))
-async def cmd_unban(message: Message) -> None:
-    if not await _admin_only(message):
+        member = await message.bot.get_chat_member(message.chat.id, target.id)
+        if member.status in ("creator", "administrator"):
+            await message.reply("Этот участник управляет чатом.")
+            return
+        if command == "mute":
+            index = 1 if replied else 2
+            minutes = _parse_amount(parts[index]) if len(parts) > index else 10
+            if minutes is None or minutes > 1440:
+                await message.reply("Укажи длительность от 1 до 1440 минут. По умолчанию 10.")
+                return
+            await mute_member(message.bot, message.chat.id, target.id, minutes)
+            outcome = f"Мут на {minutes} мин"
+        else:
+            actions = {"ban": (ban_member, "Бан"), "unmute": (unmute_member, "Мут снят"),
+                       "unban": (unban_member, "Бан снят")}
+            change, outcome = actions[command]
+            await change(message.bot, message.chat.id, target.id)
+    except Exception:
+        log.warning("Не удалось выполнить %s в чате %s", command, message.chat.id, exc_info=True)
+        await message.reply("Не удалось изменить ограничения. Проверь права бота и статус участника.")
         return
-    target, _ = await _single_target_command(message, "unban")
-    if target is None:
-        await message.reply("Формат: <code>/unban ID_ПОЛЬЗОВАТЕЛЯ</code> (или реплаем)", parse_mode="HTML")
-        return
-    try:
-        await unban_member(message.bot, message.chat.id, target.id)
-        await message.reply(f"✅ {mention_html(target)} разбанен.", parse_mode="HTML")
-        await send_log(
-            message.bot,
-            f"✅ <b>РАЗБАН</b>\n👤 {format_user(target)}\n"
-            f"👮 {format_user(message.from_user)}\n🕒 {now_label()}",
-        )
-    except Exception as exc:
-        await message.reply(f"Не удалось: <code>{esc(exc)}</code>", parse_mode="HTML")
+    await message.reply(f"{outcome} · {mention_html(target)}", parse_mode="HTML")
+    await send_log(message.bot, f"{outcome} · {format_user(target)} · {format_user(message.from_user)}")
 
 
 @admin_router.message(ChatAllowedFilter(), Command("stats"))

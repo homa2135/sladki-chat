@@ -66,15 +66,18 @@ async def _resolve_target(
     replied = message.reply_to_message
     if replied and replied.from_user is not None:
         target = replied.from_user
-    elif arg:
-        try:
-            member = await message.bot.get_chat_member(message.chat.id, arg)
-            target = member.user
-        except Exception:
-            return None, (
-                "Не нашёл такого участника в чате.\n"
-                "Укажи <code>@username</code> или ответь на его сообщение."
-            )
+    elif arg and arg.startswith("@"):
+        username = arg[1:].casefold()
+        for candidate in db.users_named(username):
+            try:
+                member = await message.bot.get_chat_member(message.chat.id, candidate)
+            except Exception:
+                continue
+            if (member.user.username or "").casefold() == username and member.status not in ("left", "kicked"):
+                target = member.user
+                break
+        else:
+            return None, "Не нашёл такого участника. Ответь на его сообщение."
     else:
         return None, (
             "Укажи получателя:\n"
@@ -88,10 +91,12 @@ async def _resolve_target(
         return None, "Себе шептать нельзя 🙂"
 
     try:
-        await message.bot.get_chat_member(message.chat.id, target.id)
+        member = await message.bot.get_chat_member(message.chat.id, target.id)
     except Exception:
+        return None, "Не удалось проверить получателя."
+    if member.status in ("left", "kicked") or getattr(member, "is_member", True) is False:
         return None, "Этого человека нет в чате."
-    return target, None
+    return member.user, None
 
 
 @router.message(Command("whisp", "whisper", prefix="!/", ignore_case=True))
@@ -188,7 +193,7 @@ async def cmd_whisp(message: Message) -> None:
         await message.answer("Не хватает коинов.", parse_mode="HTML")
         return
 
-    whisper_id = uuid.uuid4().hex[:10]
+    whisper_id = uuid.uuid4().hex
     whisper_text = (
         f"🔒 <b>ШЁПОТ</b>\n{LINE}\n"
         f"От: {mention_html(sender)}\n"
@@ -258,7 +263,10 @@ async def cb_open_whisper(callback: CallbackQuery) -> None:
     whisper_id = parts[2]
 
     row = db.get_whisper(whisper_id)
-    if row is None:
+    message = callback.message
+    if row is None or not isinstance(message, Message) or (
+        (row["chat_id"], row["message_id"]) != (message.chat.id, message.message_id)
+    ):
         await callback.answer(
             "⌛ Шёпот устарел или уже удалён.",
             show_alert=True,

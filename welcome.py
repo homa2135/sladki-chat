@@ -12,6 +12,7 @@ from aiogram.types import ChatMemberUpdated, LinkPreviewOptions, Message
 
 import config
 from moderation import mention_html
+from personality import varied
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,12 @@ async def _send_welcome(
     if _claim_once(chat_id, user.id):
         return
 
-    text = config.WELCOME_TEXT.format(mention=mention_html(user))
+    greeting = varied(user.id, "welcome", (
+        "Заходи, у нас есть свободное место за игровым столом.",
+        "Располагайся. В чате можно попросить помощи.",
+        "Кубик уже на столе. Осталось выбрать, с чего начать.",
+    ))
+    text = config.WELCOME_TEXT.format(mention=mention_html(user), greeting=greeting)
     kwargs: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,

@@ -1,4 +1,4 @@
-aiogram>=3.7
-aiohttp>=3.9
+aiogram>=3.34,<4
+aiohttp>=3.9,<4
 aiohttp-socks>=0.8
 tzdata>=2024.1

@@ -18,3 +18,8 @@ venv/
 
 papa-bot.log
 papa-bot.log.*
+
+# local environment overrides
+.env
+.env.*
+!.env.example

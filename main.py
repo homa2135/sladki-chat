@@ -8,17 +8,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.request import getproxies
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, ErrorEvent, Message
 
-import config
+try:
+    import config
+except ModuleNotFoundError as exc:
+    if exc.name != "config":
+        raise
+    raise SystemExit("Скопируй config.example.py в config.py и заполни настройки.") from None
+
 import db
 import ai
 import economy
@@ -26,7 +36,8 @@ import moderation
 import pranks
 import antiflood
 import games
-import quests
+import panel
+import personality
 import welcome
 import whisper
 
@@ -51,54 +62,45 @@ def setup_logging() -> None:
     console.setFormatter(formatter)
     root.addHandler(console)
 
-    file_handler = RotatingFileHandler(
-        LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
-    )
-    file_handler.setFormatter(formatter)
-    root.addHandler(file_handler)
+    log_path = os.environ.get("BOT_LOG_PATH", str(LOG_FILE))
+    if log_path:
+        file_handler = RotatingFileHandler(
+            log_path, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        file_handler.setFormatter(formatter)
+        root.addHandler(file_handler)
 
 
 def read_token() -> str:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if token:
+        return token
     if TOKEN_FILE.exists():
         token = TOKEN_FILE.read_text(encoding="utf-8-sig").strip()
         if token and not token.startswith("#"):
             return token
 
-    token = input("Вставь токен бота из @BotFather: ").strip()
-    if not token:
-        raise SystemExit("Токен не введён.")
-    TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
-    return token
+    raise SystemExit("Задай TELEGRAM_BOT_TOKEN или сохрани токен в локальном token.txt.")
 
 
 def read_proxy() -> str | None:
     proxy_path = BASE_DIR / getattr(config, "PROXY_FILE_NAME", "proxy.txt")
-    if not proxy_path.exists():
-        return None
-    for line in proxy_path.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            return line
-    return None
-
-
-def mask_proxy(url: str) -> str:
-    if "@" not in url:
-        return url
-    prefix, host = url.rsplit("@", 1)
-    if "://" in prefix:
-        scheme = prefix.split("://", 1)[0]
-        return f"{scheme}://***:***@{host}"
-    return f"***:***@{host}"
+    if proxy_path.is_file():
+        for line in proxy_path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return line
+    return getproxies().get("https")
 
 
 def setup_commands() -> list[BotCommand]:
     return [
-        BotCommand(command="start", description="Справка"),
+        BotCommand(command="start", description="Главное меню"),
         BotCommand(command="help", description="Все возможности"),
         BotCommand(command="daily", description="Ежедневный бонус"),
         BotCommand(command="me", description="Баланс и статистика"),
-        BotCommand(command="top", description="Топ-10 по балансу"),
+        BotCommand(command="top", description="Рейтинги"),
+        BotCommand(command="event", description="Шифр недели"),
         BotCommand(command="shop", description="Магазин"),
         BotCommand(command="quests", description="Ежедневные квесты"),
         BotCommand(command="games", description="Мини-игры"),
@@ -111,92 +113,124 @@ def setup_commands() -> list[BotCommand]:
     ]
 
 
-async def main() -> None:
-    setup_logging()
+def build_dispatcher(bot: Bot) -> Dispatcher:
+    dp = Dispatcher(events_isolation=SimpleEventIsolation())
+    inflight = set()
+    dp["inflight_updates"] = inflight
 
-    problems = config.validate()
-    if problems:
-        log.warning("Не заполнено в config.py: %s", "; ".join(problems))
-
-    token = read_token()
-    db.init()
-    refunded = games.refund_active_bets()
-    if refunded:
-        log.info("Возвращено незакрытых ставок: %s", refunded)
-
-    proxy = read_proxy()
-    session = None
-    if proxy:
+    @dp.update.outer_middleware()
+    async def track_update(handler, event, data):
+        task = asyncio.current_task()
+        inflight.add(task)
         try:
-            session = AiohttpSession(proxy=proxy)
-            log.info("Прокси: %s", mask_proxy(proxy))
-        except Exception:
-            log.exception("Не удалось создать сессию с прокси — работаю напрямую")
+            return await handler(event, data)
+        finally:
+            inflight.discard(task)
 
-    bot = Bot(
-        token=token,
-        session=session,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    dp = Dispatcher()
+    @dp.message.outer_middleware()
+    async def message_scope(handler, event: Message, data):
+        if moderation.chat_allowed(event.chat) and (event.from_user is None or not event.from_user.is_bot):
+            return await handler(event, data)
+        return None
 
-    # Учёт активности до команд и до фильтров хендлеров.
-    dp.message.outer_middleware(moderation.ChatMiddleware(bot))
-    # Антифлуд срабатывает после модерации и до команд.
+    @dp.callback_query.outer_middleware()
+    async def callback_scope(handler, event: CallbackQuery, data):
+        if isinstance(event.message, Message) and moderation.chat_allowed(event.message.chat):
+            return await handler(event, data)
+        await event.answer("Кнопка здесь недоступна.", show_alert=True)
+        return None
+
     dp.message.outer_middleware(antiflood.AntiFloodMiddleware(bot))
+    dp.message.outer_middleware(moderation.ChatMiddleware(bot))
 
     dp.include_routers(
         welcome.router,
         moderation.admin_router,
+        panel.router,
         economy.router,
         pranks.router,
         ai.router,
         games.router,
-        quests.router,
         whisper.router,
+        personality.router,
     )
 
     @dp.errors()
     async def on_error(event: ErrorEvent) -> bool:
-        log.error("Ошибка при обработке апдейта", exc_info=event.exception)
+        exc = event.exception
+        if isinstance(exc, TelegramRetryAfter):
+            feedback = f"Telegram просит паузу. Попробуй через {exc.retry_after} сек."
+            log.warning("Лимит Telegram при обработке обновления %s", event.update.update_id)
+        else:
+            feedback = "Что-то пошло не так. Открой /menu и проверь состояние перед повтором."
+            log.error("Ошибка при обработке обновления %s", event.update.update_id, exc_info=exc)
+        try:
+            if event.update.callback_query is not None:
+                await event.update.callback_query.answer(feedback, show_alert=True)
+            elif event.update.message is not None:
+                await event.update.message.reply(feedback)
+        except TelegramAPIError:
+            log.debug("Не удалось доставить сообщение об ошибке")
         return True
 
+    return dp
+
+
+async def register_commands(bot: Bot) -> None:
     base_commands = setup_commands()
     await bot.set_my_commands(base_commands)
-    for admin_id in config.ADMIN_IDS:
+    for admin_id in sorted(admin_id for admin_id in config.ADMIN_IDS if admin_id > 0):
         try:
             await bot.set_my_commands(
-                base_commands
-                + [BotCommand(command="admin", description="Админ-панель")],
+                base_commands + [BotCommand(command="admin", description="Админ-панель")],
                 scope=BotCommandScopeChat(chat_id=admin_id),
             )
         except Exception:
             log.warning("Не удалось установить команды для админа %s", admin_id)
 
-    top_task = asyncio.create_task(economy.top_awards_loop(bot))
-    tag_task = asyncio.create_task(pranks.tag_cleanup_loop(bot))
-    games_task = asyncio.create_task(games.cleanup_loop(bot))
-    whisper_task = asyncio.create_task(whisper.cleanup_loop(bot))
-    log.info("papa-bot запущен. Чаты: %s", config.CHAT_IDS or "не заданы")
+
+async def main() -> None:
+    setup_logging()
+    token = read_token()
+    proxy = read_proxy()
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-    finally:
-        top_task.cancel()
-        tag_task.cancel()
-        games_task.cancel()
-        whisper_task.cancel()
-        await asyncio.gather(
-            top_task,
-            tag_task,
-            games_task,
-            whisper_task,
-            return_exceptions=True,
+        session = AiohttpSession(proxy=proxy)
+    except (ValueError, RuntimeError):
+        raise SystemExit("Не удалось настроить прокси. Проверь proxy.txt и HTTPS_PROXY.") from None
+    tasks = []
+    dispatcher = None
+    try:
+        bot = Bot(token=token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        db_file = os.environ.get("BOT_DB_PATH") or getattr(config, "DB_FILE_NAME", "bot.db")
+        db.init(None if db_file == "bot.db" else BASE_DIR / db_file)
+        if refunded := games.refund_active_bets():
+            log.info("Возвращено незакрытых ставок: %s", refunded)
+
+        dispatcher = build_dispatcher(bot)
+        await register_commands(bot)
+        for worker in (economy.top_awards_loop, pranks.tag_cleanup_loop, games.cleanup_loop, whisper.cleanup_loop):
+            tasks.append(asyncio.create_task(worker(bot), name=worker.__name__))
+        await dispatcher.start_polling(
+            bot, allowed_updates=dispatcher.resolve_used_update_types(),
+            close_bot_session=False, tasks_concurrency_limit=64,
         )
-        refunded = games.refund_active_bets()
-        if refunded:
-            log.info("При остановке возвращено ставок: %s", refunded)
-        await bot.session.close()
-        db.close()
+    finally:
+        for task in tasks:
+            task.cancel()
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if dispatcher is not None and dispatcher["inflight_updates"]:
+                _, pending = await asyncio.wait(set(dispatcher["inflight_updates"]), timeout=5)
+                for update in pending:
+                    update.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            if tasks:
+                if refunded := games.refund_active_bets():
+                    log.info("При остановке возвращено ставок: %s", refunded)
+        finally:
+            await session.close()
+            db.close()
 
 
 if __name__ == "__main__":

@@ -36,5 +36,5 @@ def header(title: str, subtitle: str | None = None) -> str:
 def progress_bar(current: int, target: int, width: int = 10) -> str:
     target = max(1, int(target))
     current = max(0, min(int(current), target))
-    filled = round(width * current / target)
+    filled = width * current // target
     return "▰" * filled + "▱" * (width - filled)

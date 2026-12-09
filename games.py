@@ -10,7 +10,10 @@ import uuid
 from typing import Any, Optional
 
 from aiogram import Bot, F, Router, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
+
+import clock
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -20,6 +23,8 @@ from aiogram.types import (
 
 import config
 import db
+import progression as progress
+from personality import varied
 from moderation import ChatAllowedFilter, mention_html, now_label, send_log
 from ui import LINE, block, esc, fmt_num
 
@@ -29,6 +34,27 @@ router = Router(name="games")
 
 GAMES: dict[str, dict[str, Any]] = {}
 MINES: dict[str, dict[str, Any]] = {}
+
+@router.callback_query.outer_middleware()
+async def guard_game(handler, callback: CallbackQuery, data):
+    parts = (callback.data or "").split(":", 3)
+    namespace = parts[0]
+    if namespace not in {"ttt", "mine"}:
+        return await handler(callback, data)
+    registry = GAMES if namespace == "ttt" else MINES
+    game_id = parts[2] if len(parts) >= 3 else ""
+    game = registry.get(game_id)
+    message = callback.message
+    if (game is None or not isinstance(message, Message)
+            or (message.chat.id, message.message_id) != (game["chat_id"], game["message_id"])):
+        await callback.answer("Игра устарела. Открой /games.", show_alert=True)
+        return None
+    async with game["lock"]:
+        if registry.get(game_id) is not game:
+            await callback.answer("Игра уже закрыта.")
+            return None
+        return await handler(callback, data)
+
 
 X_SYM = "❌"
 O_SYM = "⭕"
@@ -41,12 +67,8 @@ TTT_LINES = (
 DICE_SYMBOLS = ["⚀", "⚁", "⚂", "⚃", "⚄", "⚅"]
 
 
-def _allowed_chat(chat_id: int) -> bool:
-    return not config.CHAT_IDS or chat_id in config.CHAT_IDS
-
-
 def _id() -> str:
-    return uuid.uuid4().hex[:10]
+    return uuid.uuid4().hex
 
 
 # ============================================================
@@ -79,6 +101,8 @@ def _new_game(
         "bet_result": None,
         "message_id": None,
         "created_at": time.time(),
+        "last_action": time.time(),
+        "lock": asyncio.Lock(),
         "result": None,
         "cancel_reason": None,
     }
@@ -92,6 +116,8 @@ def _bet_pot(game: dict[str, Any]) -> tuple[int, int, int]:
 
 
 def _bet_invite_text(game: dict[str, Any]) -> str:
+    if not game["bet"]:
+        return block("Дуэль", f"{game['x_mention']} вызывает {game['o_mention']}. Принять или отказаться?")
     pot, commission, payout = _bet_pot(game)
     return block(
         "ДУЭЛЬ НА КОИНЫ",
@@ -260,6 +286,9 @@ def _bot_move(board: list[str]) -> Optional[int]:
 async def _finish_ttt(bot: Bot, game: dict[str, Any], result: str) -> None:
     game["status"] = "finished"
     game["result"] = result
+    players = [player for player in (game["x_id"], game["o_id"]) if player is not None]
+    winner = {"x": game["x_id"], "o": game["o_id"]}.get(result)
+    progress.record_game(game["id"], "ttt", players, winner)
 
     if game.get("bet") and game.get("bet_id"):
         bet_id = str(game["bet_id"])
@@ -344,7 +373,7 @@ async def cmd_ttt(message: Message) -> None:
     bet = 0
     if len(parts) > 1:
         raw = parts[1].strip()
-        if not raw.isdigit():
+        if not raw.isascii() or not raw.isdigit() or len(raw) > 9:
             await message.reply(
                 "Ставка должна быть числом. Пример: <code>/ttt 50</code> реплаем на друга.",
                 parse_mode="HTML",
@@ -379,7 +408,7 @@ async def cmd_ttt(message: Message) -> None:
                 return
             await _send_bet_invite(message, user, target, bet)
             return
-        await _send_ttt_board(message, user, target)
+        await _send_bet_invite(message, user, target, 0)
         return
 
     if bet:
@@ -412,13 +441,11 @@ async def cb_ttt_accept(callback: CallbackQuery) -> None:
         await callback.answer("Приглашение истекло.", show_alert=True)
         return
 
-    ok, reason = db.create_bet(
-        str(game["id"]),
-        int(game["chat_id"]),
-        int(game["x_id"]),
-        int(game["o_id"]),
-        int(game["bet"]),
-    )
+    ok, reason = True, None
+    if game["bet"]:
+        ok, reason = db.create_bet(
+            game["id"], game["chat_id"], game["x_id"], game["o_id"], game["bet"],
+        )
     if not ok:
         game["status"] = "cancelled"
         if reason == "o_balance":
@@ -431,7 +458,8 @@ async def cb_ttt_accept(callback: CallbackQuery) -> None:
         await callback.answer("Недостаточно коинов для ставки.", show_alert=True)
         return
 
-    game["bet_id"] = str(game["id"])
+    game["bet_id"] = game["id"] if game["bet"] else None
+    game["last_action"] = time.time()
     game["status"] = "playing"
     game["turn"] = "x"
     await _edit_ttt(callback.bot, game)
@@ -504,30 +532,33 @@ async def cb_ttt_move(callback: CallbackQuery) -> None:
         await callback.answer("Клетка уже занята.", show_alert=True)
         return
 
-    await callback.answer()
+    game["last_action"] = time.time()
     symbol = game["turn"]
     game["board"][index] = symbol
     result = _check_ttt(game["board"])
     if result:
         await _finish_ttt(callback.bot, game, result)
+        await callback.answer()
         return
 
     game["turn"] = "o" if symbol == "x" else "x"
 
     if game["vs_bot"] and game["turn"] == "o":
-        await asyncio.sleep(0.35)
         bot_index = _bot_move(game["board"])
         if bot_index is None:
             await _finish_ttt(callback.bot, game, "draw")
+            await callback.answer()
             return
         game["board"][bot_index] = "o"
         result = _check_ttt(game["board"])
         if result:
             await _finish_ttt(callback.bot, game, result)
+            await callback.answer()
             return
         game["turn"] = "x"
 
     await _edit_ttt(callback.bot, game)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("ttt:restart:"))
@@ -543,6 +574,9 @@ async def cb_ttt_restart(callback: CallbackQuery) -> None:
         await callback.answer("Это не твоя игра.", show_alert=True)
         return
 
+    if old["status"] in ("waiting", "playing"):
+        await callback.answer("Сначала закончи или закрой текущую игру.")
+        return
     new = _new_game(
         chat_id=int(old["chat_id"]),
         x_id=int(old["x_id"]),
@@ -551,7 +585,7 @@ async def cb_ttt_restart(callback: CallbackQuery) -> None:
         o_mention=str(old["o_mention"]),
         vs_bot=bool(old["vs_bot"]),
         bet=int(old.get("bet") or 0),
-        status="waiting" if old.get("bet") else "playing",
+        status="playing" if old["vs_bot"] else "waiting",
     )
     new["message_id"] = old.get("message_id")
     GAMES.pop(str(old["id"]), None)
@@ -618,6 +652,8 @@ def _new_mines(chat_id: int, owner: types.User) -> dict[str, Any]:
         "status": "playing",
         "message_id": None,
         "created_at": time.time(),
+        "last_action": time.time(),
+        "lock": asyncio.Lock(),
     }
 
 
@@ -818,6 +854,7 @@ async def cb_mines(callback: CallbackQuery) -> None:
         await callback.answer()
         return
 
+    game["last_action"] = time.time()
     if game["flag_mode"]:
         if index in game["revealed"]:
             await callback.answer("Клетка уже открыта.", show_alert=True)
@@ -843,14 +880,18 @@ async def cb_mines(callback: CallbackQuery) -> None:
     if index in game["mines"]:
         game["status"] = "lost"
         game["revealed"].add(index)
+        progress.record_game(game["id"], "mines", [game["owner_id"]], None)
         await _edit_mines(callback.bot, game)
-        await callback.answer("💥 Бум! Попробуй ещё раз.", show_alert=True)
+        await callback.answer(varied(game["owner_id"], "mines_loss", (
+            "Бум! Следующая смена твоя.", "Мина победила этот раунд.", "Лопату отряхнули. Можно начать заново.",
+        )), show_alert=True)
         return
 
     _reveal_safe(game, index)
     total_safe = int(config.MINES_SIZE) ** 2 - int(config.MINES_COUNT)
     if len([i for i in game["revealed"] if i not in game["mines"]]) >= total_safe:
         game["status"] = "won"
+        progress.record_game(game["id"], "mines", [game["owner_id"]], game["owner_id"])
         await _edit_mines(callback.bot, game)
         await callback.answer("🏆 Победа! Все безопасные клетки открыты.")
         return
@@ -874,189 +915,61 @@ def _fun_text(kind: str) -> str:
     )
 
 
-def _fun_keyboard(kind: str) -> InlineKeyboardMarkup:
+def _fun_keyboard(kind: str, owner: int) -> InlineKeyboardMarkup:
     other = "dice" if kind == "coin" else "coin"
-    other_label = "🎲 Кости" if other == "dice" else "🪙 Монетка"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔄 Ещё раз",
-                    callback_data=f"fun:{kind}",
-                ),
-                InlineKeyboardButton(
-                    text=other_label,
-                    callback_data=f"fun:{other}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🎮 Все игры",
-                    callback_data="fun:menu",
-                )
-            ],
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Ещё раз", callback_data=f"fun:{owner}:{kind}"),
+         InlineKeyboardButton(text="Кости" if other == "dice" else "Монетка",
+                              callback_data=f"fun:{owner}:{other}")],
+        [InlineKeyboardButton(text="Игры", callback_data=f"hub:{owner}:games:")],
+    ])
 
 
-async def _send_fun(message: Message, kind: str) -> None:
-    await message.answer(
-        _fun_text(kind),
-        parse_mode="HTML",
-        reply_markup=_fun_keyboard(kind),
-    )
+async def launch(message: Message, player: types.User, game: str) -> None:
+    if game == "ttt":
+        await _send_ttt_board(message, player)
+    elif game == "mines":
+        await _send_mines(message, player)
+    else:
+        await message.answer(_fun_text(game), parse_mode="HTML", reply_markup=_fun_keyboard(game, player.id))
+        progress.record(player.id, game, clock.day_key())
 
 
-@router.message(ChatAllowedFilter(), Command("coin", ignore_case=True))
-async def cmd_coin(message: Message) -> None:
-    await _send_fun(message, "coin")
-
-
-@router.message(ChatAllowedFilter(), Command("dice", ignore_case=True))
-async def cmd_dice(message: Message) -> None:
-    await _send_fun(message, "dice")
+@router.message(ChatAllowedFilter(), Command("coin", "dice", ignore_case=True))
+async def cmd_fun(message: Message) -> None:
+    if message.from_user is not None:
+        kind = (message.text or "").split()[0][1:].split("@", 1)[0].lower()
+        await launch(message, message.from_user, kind)
 
 
 @router.callback_query(F.data.startswith("fun:"))
 async def cb_fun(callback: CallbackQuery) -> None:
-    if not isinstance(callback.message, Message):
-        await callback.answer("Сообщение устарело. Открой /games.", show_alert=True)
+    parts = (callback.data or "").split(":")
+    if not isinstance(callback.message, Message) or len(parts) != 3:
+        await callback.answer("Открой /games заново.", show_alert=True)
         return
-    action = (callback.data or "").split(":", 1)[-1]
-    if action == "menu":
-        await callback.message.edit_text(
-            _games_text(),
-            parse_mode="HTML",
-            reply_markup=_games_keyboard(),
-        )
-        await callback.answer()
+    _, owner, kind = parts
+    if owner != str(callback.from_user.id) or kind not in {"coin", "dice"}:
+        await callback.answer("Открой свою игру через /games.", show_alert=True)
         return
-    if action not in ("coin", "dice"):
-        await callback.answer()
-        return
-    await callback.message.edit_text(
-        _fun_text(action),
-        parse_mode="HTML",
-        reply_markup=_fun_keyboard(action),
-    )
+    progress.record(callback.from_user.id, kind, clock.day_key())
     await callback.answer()
-
-
-# ============================================================
-# Меню игр
-# ============================================================
-
-def _games_text() -> str:
-    return block(
-        "ИГРОВАЯ ЗОНА",
-        "🎮 <b>Крестики-нолики</b>\n"
-        "   с ботом или с другом на кнопках\n\n"
-        "💰 <b>Дуэль на коины</b>\n"
-        f"   ставка от {config.GAME_BET_MIN} до {config.GAME_BET_MAX} 🪙\n\n"
-        "💣 <b>Сапёр 5×5</b>\n"
-        "   пять мин и режим флажков\n\n"
-        "🪙 <b>Монетка</b> · 🎲 <b>Кости</b>\n"
-        "   быстрые игры на удачу\n\n"
-        "Выбирай кнопку ниже 👇",
-    )
-
-
-def _games_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="❌ Крестики с ботом",
-                    callback_data="games:ttt_bot",
-                ),
-                InlineKeyboardButton(
-                    text="👥 С другом",
-                    callback_data="games:ttt_friend",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="💰 Дуэль на коины",
-                    callback_data="games:ttt_bet",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="💣 Сапёр 5×5",
-                    callback_data="games:mines",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🪙 Монетка",
-                    callback_data="games:coin",
-                ),
-                InlineKeyboardButton(
-                    text="🎲 Кости",
-                    callback_data="games:dice",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="✖️ Закрыть",
-                    callback_data="games:close",
-                )
-            ],
-        ]
-    )
-
-
-@router.message(ChatAllowedFilter(), Command("games", "game", ignore_case=True))
-async def cmd_games(message: Message) -> None:
-    await message.answer(
-        _games_text(),
-        parse_mode="HTML",
-        reply_markup=_games_keyboard(),
-    )
+    try:
+        await callback.message.edit_text(_fun_text(kind), parse_mode="HTML",
+                                         reply_markup=_fun_keyboard(kind, callback.from_user.id))
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message.lower():
+            raise
 
 
 @router.callback_query(F.data.startswith("games:"))
-async def cb_games(callback: CallbackQuery) -> None:
-    action = (callback.data or "").split(":", 1)[-1]
-    message = callback.message
-    if not isinstance(message, Message):
-        await callback.answer("Сообщение устарело. Открой /games.", show_alert=True)
-        return
-    if not _allowed_chat(message.chat.id):
-        await callback.answer("Игры здесь недоступны.", show_alert=True)
-        return
+async def old_game_menu(callback: CallbackQuery) -> None:
+    await callback.answer("Меню обновилось. Открой /games.", show_alert=True)
 
-    if action == "ttt_bot":
-        await _send_ttt_board(message, callback.from_user)
-        await callback.answer("Игра началась! Ты — ❌")
-    elif action == "ttt_friend":
-        await callback.answer(
-            "Ответь на сообщение друга и напиши /ttt",
-            show_alert=True,
-        )
-    elif action == "ttt_bet":
-        await callback.answer(
-            f"Ответь на сообщение друга и напиши /ttt {config.GAME_BET_MIN}",
-            show_alert=True,
-        )
-    elif action == "mines":
-        await _send_mines(message, callback.from_user)
-        await callback.answer("Сапёр начался!")
-    elif action in ("coin", "dice"):
-        await message.edit_text(
-            _fun_text(action),
-            parse_mode="HTML",
-            reply_markup=_fun_keyboard(action),
-        )
-        await callback.answer()
-    elif action == "close":
-        try:
-            await message.delete()
-        except Exception:
-            pass
-        await callback.answer("Закрыто")
-    else:
-        await callback.answer()
+
+@router.callback_query(F.data.startswith("ttt:") | F.data.startswith("mine:"))
+async def stale_game_action(callback: CallbackQuery) -> None:
+    await callback.answer("Кнопка устарела. Открой /games.")
 
 
 # ============================================================
@@ -1081,7 +994,9 @@ async def cleanup_loop(bot: Bot) -> None:
             waiting_seconds = int(config.GAME_WAITING_MINUTES) * 60
 
             for game_id, game in list(GAMES.items()):
-                age = now - float(game.get("created_at") or now)
+                if game["lock"].locked():
+                    continue
+                age = now - game["last_action"]
                 if game["status"] == "waiting" and age > waiting_seconds:
                     game["status"] = "expired"
                     game["cancel_reason"] = "Приглашение истекло. Коины не списаны."
@@ -1098,12 +1013,15 @@ async def cleanup_loop(bot: Bot) -> None:
                     GAMES.pop(game_id, None)
 
             for game_id, game in list(MINES.items()):
-                age = now - float(game.get("created_at") or now)
+                if game["lock"].locked():
+                    continue
+                age = now - game["last_action"]
                 if age > idle_seconds:
                     MINES.pop(game_id, None)
 
             for bet in db.get_stale_bets(int(now) - idle_seconds):
-                db.refund_bet(str(bet["id"]))
+                if bet["id"] not in GAMES:
+                    db.refund_bet(bet["id"])
         except asyncio.CancelledError:
             raise
         except Exception:

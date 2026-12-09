@@ -36,7 +36,7 @@ class AntiFloodMiddleware(BaseMiddleware):
         user = event.from_user
         if user is None or user.is_bot:
             return await handler(event, data)
-        if event.new_chat_members:
+        if event.new_chat_members or event.message_thread_id in config.FLOOD_TOPICS:
             return await handler(event, data)
         if event.text and event.text.startswith(("/", "!")):
             return await handler(event, data)
@@ -72,8 +72,9 @@ class AntiFloodMiddleware(BaseMiddleware):
                 return await handler(event, data)
         except Exception:
             log.debug("Не удалось проверить статус %s в чате %s", user.id, event.chat.id)
+            return await handler(event, data)
 
-        if now - self._noticed.get(key, 0.0) < 60:
+        if now - self._noticed.get(key, float("-inf")) < 60:
             return await handler(event, data)
 
         self._noticed[key] = now
